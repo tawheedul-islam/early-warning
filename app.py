@@ -18,6 +18,7 @@ ACTIONS = ["Advisor meeting", "Tutoring referral", "Parent contact",
 LEVEL_LABEL = {"High": "🔴 High", "Medium": "🟠 Medium", "Low": "🟢 Low"}
 DB = "ews.db"
 SALT = "ews-demo-salt"
+UPLOAD_PATH = "uploaded_students.csv"
 
 st.set_page_config(page_title="Early Warning System", page_icon="🎓",
                    layout="wide")
@@ -83,8 +84,14 @@ def load_model():
     return joblib.load("model.joblib")
 
 
+def data_version():
+    return os.path.getmtime(UPLOAD_PATH) if os.path.exists(UPLOAD_PATH) else 0
+
+
 @st.cache_data
-def load_data():
+def load_data(version):
+    if os.path.exists(UPLOAD_PATH):
+        return pd.read_csv(UPLOAD_PATH, dtype={"student_id": str})
     d = pd.read_csv("student-mat.csv", sep=";")
     d.insert(0, "student_id", [f"S{i+1:03d}" for i in range(len(d))])
     return d
@@ -94,7 +101,7 @@ model = load_model()
 scaler = model.named_steps["standardscaler"]
 clf = model.named_steps["logisticregression"]
 
-df = load_data()
+df = load_data(data_version())
 df["risk_prob"] = model.predict_proba(df[FEATURES])[:, 1]
 df["risk_level"] = df["risk_prob"].apply(level)
 df["risk_label"] = df["risk_level"].map(LEVEL_LABEL)
@@ -342,9 +349,48 @@ def student_page(user):
     else:
         st.dataframe(mine, use_container_width=True, hide_index=True)
 
+def parse_upload(file):
+    raw = None
+    for sep in (None, ";", ","):
+        file.seek(0)
+        try:
+            raw = pd.read_csv(file, sep=sep, engine="python")
+        except Exception:
+            continue
+        if all(c in raw.columns for c in FEATURES):
+            break
+    if raw is None:
+        return None, "Could not read this file as CSV"
+    missing = [c for c in FEATURES if c not in raw.columns]
+    if missing:
+        return None, "Missing columns: " + ", ".join(missing)
+    before = len(raw)
+    for c in FEATURES:
+        raw[c] = pd.to_numeric(raw[c], errors="coerce")
+    raw = raw.dropna(subset=FEATURES).reset_index(drop=True)
+    if raw.empty:
+        return None, "No valid rows found"
+    if "student_id" in raw.columns:
+        raw["student_id"] = raw["student_id"].astype(str).str.strip()
+        if raw["student_id"].duplicated().any():
+            return None, "Duplicate student_id values found"
+    else:
+        raw.insert(0, "student_id", [f"S{i+1:03d}" for i in range(len(raw))])
+    return raw, f"{len(raw)} valid rows ({before - len(raw)} skipped)"
+
+
+def add_missing_students(ids):
+    existing = set(query("SELECT username FROM users")["username"])
+    pw = hash_pw("student123")
+    new = [(sid, pw, "Student", sid) for sid in ids if sid not in existing]
+    if new:
+        con = sqlite3.connect(DB)
+        con.executemany("INSERT INTO users VALUES (?,?,?,?)", new)
+        con.commit()
+        con.close()
 
 def admin_page(user):
-    tab1, tab2 = st.tabs(["📊 Overview", "🔍 Audit log"])
+    tab1, tab2, tab3 = st.tabs(["📊 Overview", "📤 Import data", "🔍 Audit log"])
     with tab1:
         c1, c2, c3 = st.columns(3)
         c1.metric("Students", len(df))
@@ -355,13 +401,46 @@ def admin_page(user):
         st.subheader("All interventions")
         st.dataframe(query("SELECT * FROM interventions ORDER BY id DESC"),
                      use_container_width=True, hide_index=True)
+
     with tab2:
+        source = "uploaded file" if os.path.exists(UPLOAD_PATH) else "default UCI dataset"
+        st.info(f"Current data: **{source}** ({len(df)} students)")
+        st.write("Upload a CSV with these columns: "
+                 "`age, absences, failures, G1, G2, goout` "
+                 "(grades on a 0 to 20 scale). An optional `student_id` "
+                 "column is used if present.")
+        template = pd.DataFrame([{"student_id": "S001", "age": 17, "absences": 4,
+                                  "failures": 0, "G1": 10, "G2": 11, "goout": 3}])
+        st.download_button("⬇️ Download CSV template", template.to_csv(index=False),
+                           "template.csv", "text/csv")
+        file = st.file_uploader("Choose a CSV file", type="csv")
+        if file is not None:
+            new_df, msg = parse_upload(file)
+            if new_df is None:
+                st.error(msg)
+            else:
+                st.success(msg)
+                st.dataframe(new_df.head(10), use_container_width=True,
+                             hide_index=True)
+                if st.button("Use this data", type="primary"):
+                    new_df.to_csv(UPLOAD_PATH, index=False)
+                    add_missing_students(new_df["student_id"].tolist())
+                    log(user["username"], "UPLOAD_DATA", f"{len(new_df)} students")
+                    st.session_state["flash"] = f"{len(new_df)} students imported ✅"
+                    st.rerun()
+        if os.path.exists(UPLOAD_PATH):
+            if st.button("Reset to default dataset"):
+                os.remove(UPLOAD_PATH)
+                log(user["username"], "RESET_DATA")
+                st.session_state["flash"] = "Back to the default dataset ✅"
+                st.rerun()
+
+    with tab3:
         st.subheader("Audit log (latest 200)")
         audit = query("SELECT * FROM audit_log ORDER BY id DESC LIMIT 200")
         st.dataframe(audit, use_container_width=True, hide_index=True)
         st.download_button("⬇️ Download audit log (CSV)",
                            audit.to_csv(index=False), "audit_log.csv", "text/csv")
-
 
 # ---------- main ----------
 if "flash" in st.session_state:
